@@ -2,8 +2,9 @@
 <html lang="ru">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#0e0e10" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>Гардероб — Сыктывкар</title>
@@ -910,12 +911,16 @@
         </div>
       </div>
       <div class="field">
-        <label for="modelSelect">Модель</label>
+        <label for="modelSelect">Модель (Gemini 3-го поколения)</label>
         <select id="modelSelect">
-  <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (рекомендуется)</option>
-  <option value="gemini-3.5-flash">gemini-3.5-flash</option>
-  <option value="gemini-2.5-flash-lite">gemini-2.5-flash-lite</option>
+          <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (рекомендуется)</option>
+          <option value="gemini-3.5-flash">gemini-3.5-flash</option>
+          <option value="gemini-3-flash-preview">gemini-3-flash-preview</option>
+          <option value="gemini-3-pro-preview">gemini-3-pro-preview</option>
         </select>
+      </div>
+      <div class="btn-row" style="margin-bottom:8px;">
+        <button type="button" class="btn btn-secondary" id="refreshModelsBtn">Загрузить модели 3.x с API</button>
       </div>
       <button type="button" class="btn btn-primary btn-block" id="saveSettingsBtn">Сохранить</button>
     </div>
@@ -945,7 +950,7 @@
       </div>
     </div>
 
-    <div class="version-tag">Версия 3.0</div>
+    <div class="version-tag">Версия 3.1</div>
   </section>
 </main>
 
@@ -1070,7 +1075,19 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function() {
       el.classList.remove("show");
-    }, 2400);
+    }, 2600);
+  }
+
+  function formatFetchError(err) {
+    if (!err) return "Неизвестная ошибка";
+    if (err.name === "AbortError") {
+      return "Превышено время ожидания (проверь VPN и интернет)";
+    }
+    const msg = err.message || String(err);
+    if (/failed to fetch|load failed|networkerror/i.test(msg)) {
+      return "Нет связи с сервером (для Gemini нужен включённый VPN)";
+    }
+    return msg;
   }
 
   window.addEventListener("error", function(e) {
@@ -1122,16 +1139,30 @@
 
   function extractJson(text) {
     const raw = String(text || "").trim();
-    try { return JSON.parse(raw); } catch (_) {}
+    const unwrap = function(val) {
+      if (Array.isArray(val) && val.length === 1 && val[0] && typeof val[0] === "object") {
+        return val[0];
+      }
+      return val;
+    };
+    try { return unwrap(JSON.parse(raw)); } catch (_) {}
     const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
-    try { return JSON.parse(cleaned); } catch (_) {}
+    try { return unwrap(JSON.parse(cleaned)); } catch (_) {}
     const match = cleaned.match(/\{[\s\S]*\}/);
-    if (match) return JSON.parse(match[0]);
+    if (match) return unwrap(JSON.parse(match[0]));
     throw new Error("ИИ вернул невалидный JSON");
   }
 
-  // --- СОСТОЯНИЕ ---
+  // --- СОСТОЯНИЕ И МОДЕЛИ GEMINI 3+ ---
   const DEFAULT_CITY = { name: "Сыктывкар", lat: 61.6688, lon: 50.8364 };
+  const DEFAULT_MODEL = "gemini-3.5-flash-lite";
+  const FALLBACK_MODELS = [
+    { id: "gemini-3.5-flash-lite", label: "gemini-3.5-flash-lite (рекомендуется)" },
+    { id: "gemini-3.5-flash", label: "gemini-3.5-flash" },
+    { id: "gemini-3-flash-preview", label: "gemini-3-flash-preview" },
+    { id: "gemini-3-pro-preview", label: "gemini-3-pro-preview" }
+  ];
+
   const CAT_LABELS = {
     base: "База",
     mid: "Утепление",
@@ -1149,9 +1180,18 @@
   let lastOutfitIds = [];
   let editingItemId = null;
   let modalImageData = null; // { dataUrl, base64, mimeType }
+  let isBatchRunning = false;
+  let isSavingItem = false;
 
   const firstEventBtn = document.querySelector(".event-btn.selected");
   let selectedEvent = firstEventBtn ? firstEventBtn.dataset.event : "";
+
+  function isGen3OrNewer(modelId) {
+    const id = String(modelId || "").trim();
+    if (!/^gemini-([3-9]|[1-9]\d)(?:\.\d+)?(?:-|$)/i.test(id)) return false;
+    if (/embedding|imagen|veo|tts|audio|live|aqa/i.test(id)) return false;
+    return true;
+  }
 
   function getSavedCity() {
     try {
@@ -1170,10 +1210,108 @@
   }
 
   function getModel() {
-    return safeGetStorage("gemini_model") || "gemini-2.5-flash";
+    const saved = (safeGetStorage("gemini_model") || "").trim();
+    if (isGen3OrNewer(saved)) return saved;
+    safeSetStorage("gemini_model", DEFAULT_MODEL);
+    return DEFAULT_MODEL;
   }
 
-  // --- БАЗА ДАННЫХ (IndexedDB — совместима с v2) ---
+  function getCachedModels() {
+    try {
+      const raw = safeGetStorage("gemini_models_cache");
+      if (!raw) return null;
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr) && arr.length) {
+        const clean = arr.filter(function(m) {
+          return m && typeof m.id === "string" && isGen3OrNewer(m.id);
+        });
+        if (clean.length) return clean;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function populateModelSelect(selectedId) {
+    const select = document.getElementById("modelSelect");
+    if (!select) return;
+    const list = (getCachedModels() || FALLBACK_MODELS).slice();
+    const target = isGen3OrNewer(selectedId) ? selectedId : DEFAULT_MODEL;
+
+    if (!list.some(function(m) { return m.id === target; })) {
+      list.unshift({ id: target, label: target });
+    }
+
+    select.innerHTML = list.map(function(m) {
+      return '<option value="' + escapeHtml(m.id) + '">' + escapeHtml(m.label || m.id) + "</option>";
+    }).join("");
+    select.value = target;
+  }
+
+  async function refreshModelsFromAPI() {
+    const inputKey = (document.getElementById("apiKeyInput").value || "").trim();
+    const apiKey = inputKey || getApiKey();
+    if (!apiKey) {
+      showToast("Сначала вставь API-ключ");
+      return;
+    }
+
+    const btn = document.getElementById("refreshModelsBtn");
+    btn.disabled = true;
+    btn.textContent = "Загружаю...";
+    clearDebugError();
+
+    try {
+      const url = "https://generativelanguage.googleapis.com/v1beta/models?key=" + encodeURIComponent(apiKey);
+      const res = await fetchWithTimeout(url, {}, 20000);
+      const data = await res.json().catch(function() { return {}; });
+      if (!res.ok) {
+        const msg = data.error && data.error.message ? data.error.message : ("HTTP " + res.status);
+        throw new Error(msg);
+      }
+
+      const rawModels = Array.isArray(data.models) ? data.models : [];
+      const gen3 = rawModels
+        .filter(function(m) {
+          const id = String(m.name || "").replace(/^models\//, "");
+          const methods = Array.isArray(m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+          return isGen3OrNewer(id) && methods.indexOf("generateContent") !== -1;
+        })
+        .map(function(m) {
+          const id = String(m.name || "").replace(/^models\//, "");
+          const label = id === DEFAULT_MODEL ? (id + " (рекомендуется)") : id;
+          return { id: id, label: label };
+        });
+
+      if (!gen3.length) {
+        throw new Error("API не вернул доступных моделей Gemini 3+ для этого ключа");
+      }
+
+      gen3.sort(function(a, b) {
+        if (a.id === DEFAULT_MODEL) return -1;
+        if (b.id === DEFAULT_MODEL) return 1;
+        return a.id.localeCompare(b.id);
+      });
+
+      if (inputKey) {
+        safeSetStorage("gemini_api_key", inputKey);
+        checkApiKeyWarning();
+      }
+
+      safeSetStorage("gemini_models_cache", JSON.stringify(gen3));
+      const current = getModel();
+      const nextSelected = gen3.some(function(m) { return m.id === current; }) ? current : gen3[0].id;
+      safeSetStorage("gemini_model", nextSelected);
+      populateModelSelect(nextSelected);
+      showToast("Модели 3.x загружены (" + gen3.length + ") и сохранены");
+    } catch (err) {
+      showDebugError("Список моделей: " + formatFetchError(err));
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Загрузить модели 3.x с API";
+    }
+  }
+
+  // --- БАЗА ДАННЫХ (IndexedDB — совместима с v2/v3) ---
   function initDB() {
     return new Promise(function(resolve, reject) {
       if (!window.indexedDB) {
@@ -1327,7 +1465,7 @@
       await fetchWeather();
       showToast("Город обновлён: " + r.name);
     } catch (err) {
-      showDebugError("Поиск города: " + err.message);
+      showDebugError("Поиск города: " + formatFetchError(err));
     }
   }
 
@@ -1348,22 +1486,29 @@
       payload.generationConfig.responseMimeType = "application/json";
     }
 
-    const res = await fetchWithTimeout(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    }, 35000);
+    let res;
+    try {
+      res = await fetchWithTimeout(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      }, 45000);
+    } catch (err) {
+      throw new Error(formatFetchError(err));
+    }
 
     const data = await res.json().catch(function() { return {}; });
     if (!res.ok) {
       const msg = data.error && data.error.message ? data.error.message : ("HTTP " + res.status);
-      throw new Error(msg);
+      throw new Error("[" + model + "] " + msg);
     }
 
-    const partsArr = (data.candidates &&
-      data.candidates[0] &&
-      data.candidates[0].content &&
-      data.candidates[0].content.parts) || [];
+    if (data.promptFeedback && data.promptFeedback.blockReason) {
+      throw new Error("Запрос заблокирован фильтром Gemini: " + data.promptFeedback.blockReason);
+    }
+
+    const candidate = data.candidates && data.candidates[0];
+    const partsArr = (candidate && candidate.content && candidate.content.parts) || [];
 
     const text = partsArr
       .filter(function(p) { return p && typeof p.text === "string" && !p.thought; })
@@ -1371,7 +1516,10 @@
       .join("\n")
       .trim();
 
-    if (!text) throw new Error("Пустой ответ от Gemini");
+    if (!text) {
+      const reason = candidate && candidate.finishReason ? (" (" + candidate.finishReason + ")") : "";
+      throw new Error("Пустой ответ от Gemini" + reason);
+    }
     return expectJson ? extractJson(text) : text;
   }
 
@@ -1416,6 +1564,10 @@
         img.onload = function() {
           let w = img.width;
           let h = img.height;
+          if (!w || !h) {
+            reject(new Error("Повреждённое изображение"));
+            return;
+          }
           if (w > h && w > maxSide) {
             h = Math.round(h * maxSide / w);
             w = maxSide;
@@ -1426,7 +1578,12 @@
           const canvas = document.createElement("canvas");
           canvas.width = w;
           canvas.height = h;
-          canvas.getContext("2d").drawImage(img, 0, 0, w, h);
+          const ctx = canvas.getContext("2d");
+          if (!ctx) {
+            reject(new Error("Браузер не смог создать canvas"));
+            return;
+          }
+          ctx.drawImage(img, 0, 0, w, h);
           const dataUrl = canvas.toDataURL("image/jpeg", quality);
           resolve({
             dataUrl: dataUrl,
@@ -1524,6 +1681,7 @@
     const btn = document.getElementById("aiFillBtn");
     btn.disabled = true;
     btn.textContent = "Анализирую...";
+    clearDebugError();
 
     try {
       const info = await recognizeClothingWithAI(modalImageData);
@@ -1546,6 +1704,7 @@
   }
 
   async function saveItemFromModal() {
+    if (isSavingItem) return;
     if (!modalImageData || !modalImageData.dataUrl) {
       showToast("Добавь фото вещи");
       return;
@@ -1574,6 +1733,10 @@
       createdAt: existing && existing.createdAt ? existing.createdAt : Date.now()
     };
 
+    const saveBtn = document.getElementById("saveItemBtn");
+    isSavingItem = true;
+    saveBtn.disabled = true;
+
     try {
       await saveClothItem(item);
       const wasEdit = Boolean(editingItemId);
@@ -1582,6 +1745,9 @@
       showToast(wasEdit ? "Изменения сохранены" : "Вещь добавлена");
     } catch (err) {
       showDebugError("Сохранение: " + err.message);
+    } finally {
+      isSavingItem = false;
+      saveBtn.disabled = false;
     }
   }
 
@@ -1604,6 +1770,12 @@
     const inputEl = document.getElementById("batchPhotoInput");
     if (!files.length) return;
 
+    if (isBatchRunning) {
+      showToast("Подожди завершения текущей загрузки");
+      if (inputEl) inputEl.value = "";
+      return;
+    }
+
     if (!getApiKey()) {
       showToast("Сначала вставь ключ Gemini API в Настройках");
       switchTab("settings");
@@ -1612,6 +1784,12 @@
     }
 
     clearDebugError();
+    isBatchRunning = true;
+    const batchBtn = document.getElementById("batchUploadBtn");
+    const addBtn = document.getElementById("openAddModalBtn");
+    batchBtn.disabled = true;
+    addBtn.disabled = true;
+
     const box = document.getElementById("uploadProgress");
     const statusEl = document.getElementById("progressStatus");
     const countEl = document.getElementById("progressCount");
@@ -1624,48 +1802,60 @@
     let failCount = 0;
     let lastErr = "";
     let lastCreatedItem = null;
+    let abortedEarly = false;
 
-    for (let i = 0; i < files.length; i++) {
-      statusEl.textContent = "Анализ фото " + (i + 1) + "...";
-      countEl.textContent = i + "/" + files.length;
+    try {
+      for (let i = 0; i < files.length; i++) {
+        statusEl.textContent = "Анализ фото " + (i + 1) + "...";
+        countEl.textContent = i + "/" + files.length;
 
-      try {
-        const img = await compressImage(files[i], 640, 0.72);
-        const info = await recognizeClothingWithAI(img);
-        const item = {
-          id: "item_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-          image: img.dataUrl,
-          name: info.name,
-          category: info.category,
-          color: info.color || "не указан",
-          warmth: info.warmth,
-          style: info.style,
-          notes: info.notes,
-          createdAt: Date.now()
-        };
-        await saveClothItem(item);
-        lastCreatedItem = item;
-        okCount++;
-      } catch (err) {
-        failCount++;
-        lastErr = err.message;
+        try {
+          const img = await compressImage(files[i], 640, 0.72);
+          const info = await recognizeClothingWithAI(img);
+          const item = {
+            id: "item_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+            image: img.dataUrl,
+            name: info.name,
+            category: info.category,
+            color: info.color || "не указан",
+            warmth: info.warmth,
+            style: info.style,
+            notes: info.notes,
+            createdAt: Date.now()
+          };
+          await saveClothItem(item);
+          lastCreatedItem = item;
+          okCount++;
+        } catch (err) {
+          failCount++;
+          lastErr = err.message;
+          if (/api key not valid|api_key_invalid|no longer available|not found|403|404/i.test(lastErr)) {
+            abortedEarly = true;
+            break;
+          }
+        }
+
+        countEl.textContent = (i + 1) + "/" + files.length;
+        barEl.style.width = Math.round(((i + 1) / files.length) * 100) + "%";
+        if (i < files.length - 1) await sleep(1200);
       }
 
-      countEl.textContent = (i + 1) + "/" + files.length;
-      barEl.style.width = Math.round(((i + 1) / files.length) * 100) + "%";
-      if (i < files.length - 1) await sleep(1200);
-    }
+      statusEl.textContent = (abortedEarly ? "Остановлено. " : "Готово. ") +
+        "Добавлено: " + okCount + (failCount ? ", ошибок: " + failCount : "");
+      if (failCount) showDebugError("Ошибка загрузки: " + lastErr);
+      await renderWardrobe();
 
-    statusEl.textContent = "Готово. Добавлено: " + okCount + (failCount ? ", ошибок: " + failCount : "");
-    if (failCount) showDebugError("Часть фото не загрузилась: " + lastErr);
-    if (inputEl) inputEl.value = "";
-    await renderWardrobe();
-
-    if (files.length === 1 && lastCreatedItem) {
-      openItemModal(lastCreatedItem);
-      showToast("Проверь название и описание");
-    } else if (okCount > 0) {
-      showToast("Добавлено вещей: " + okCount);
+      if (files.length === 1 && lastCreatedItem) {
+        openItemModal(lastCreatedItem);
+        showToast("Проверь название и описание");
+      } else if (okCount > 0) {
+        showToast("Добавлено вещей: " + okCount);
+      }
+    } finally {
+      isBatchRunning = false;
+      batchBtn.disabled = false;
+      addBtn.disabled = false;
+      if (inputEl) inputEl.value = "";
     }
   }
 
@@ -1781,7 +1971,15 @@
       const byId = {};
       clothes.forEach(function(c) { byId[c.id] = c; });
 
-      const picked = ids.map(function(id) { return byId[id]; }).filter(Boolean);
+      const seen = {};
+      const picked = [];
+      ids.forEach(function(id) {
+        if (byId[id] && !seen[id]) {
+          seen[id] = true;
+          picked.push(byId[id]);
+        }
+      });
+
       if (!picked.length) throw new Error("ИИ не выбрал ни одной существующей вещи");
 
       lastOutfitIds = picked.map(function(item) { return item.id; });
@@ -1817,11 +2015,14 @@
 
   function saveSettings() {
     const key = document.getElementById("apiKeyInput").value.trim();
-    const model = document.getElementById("modelSelect").value;
+    const rawModel = document.getElementById("modelSelect").value;
+    const model = isGen3OrNewer(rawModel) ? rawModel : DEFAULT_MODEL;
     safeSetStorage("gemini_api_key", key);
     safeSetStorage("gemini_model", model);
+    document.getElementById("modelSelect").value = model;
     checkApiKeyWarning();
-    showToast(key ? "Настройки сохранены" : "Ключ очищен");
+    clearDebugError();
+    showToast(key ? "Сохранено (" + model + ")" : "Ключ очищен");
   }
 
   async function exportBackup() {
@@ -1864,9 +2065,10 @@
           count++;
         }
       }
-      if (data.city && data.city.name) {
+      if (data.city && data.city.name && typeof data.city.lat === "number" && typeof data.city.lon === "number") {
         safeSetStorage("wardrobe_city", JSON.stringify(data.city));
         document.getElementById("cityInput").value = data.city.name;
+        await fetchWeather();
       }
       await renderWardrobe();
       showToast("Загружено вещей: " + count);
@@ -1897,6 +2099,7 @@
       });
       btn.classList.add("selected");
       selectedEvent = btn.dataset.event || "";
+      lastOutfitIds = [];
     });
 
     document.getElementById("generateBtn").addEventListener("click", function() {
@@ -1945,6 +2148,11 @@
     document.getElementById("itemModal").addEventListener("click", function(e) {
       if (e.target.id === "itemModal") closeItemModal();
     });
+    document.addEventListener("keydown", function(e) {
+      if (e.key === "Escape" && document.getElementById("itemModal").classList.contains("open")) {
+        closeItemModal();
+      }
+    });
     document.getElementById("pickSinglePhotoBtn").addEventListener("click", function() {
       document.getElementById("singlePhotoInput").click();
     });
@@ -1960,6 +2168,7 @@
       const inp = document.getElementById("apiKeyInput");
       inp.type = inp.type === "password" ? "text" : "password";
     });
+    document.getElementById("refreshModelsBtn").addEventListener("click", refreshModelsFromAPI);
     document.getElementById("saveSettingsBtn").addEventListener("click", saveSettings);
     document.getElementById("updateCityBtn").addEventListener("click", updateCity);
     document.getElementById("exportBackupBtn").addEventListener("click", exportBackup);
@@ -1979,8 +2188,7 @@
     const keyInput = document.getElementById("apiKeyInput");
     if (keyInput && savedKey) keyInput.value = savedKey;
 
-    const modelSelect = document.getElementById("modelSelect");
-    if (modelSelect) modelSelect.value = getModel();
+    populateModelSelect(getModel());
 
     const cityInput = document.getElementById("cityInput");
     if (cityInput) cityInput.value = getSavedCity().name;
